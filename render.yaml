@@ -1,6 +1,13 @@
 # Render blueprint for Español para Todos.
 # Deploy: push this repo to GitHub, then in Render click "New +" → "Blueprint"
-# and select the repo.
+# and select the repo. This provisions the web service plus a managed
+# PostgreSQL database and wires DATABASE_URL automatically.
+databases:
+  - name: espanol-db
+    plan: free
+    databaseName: espanol
+    user: espanol
+
 services:
   - type: web
     name: espanol-para-todos
@@ -13,10 +20,8 @@ services:
       - key: PYTHON_VERSION
         value: "3.12.4"
       - key: SECRET_KEY
-        generateValue: true      # stable secret so logins survive restarts
-      - key: DATA_DIR
-        value: /data
-    disk:
-      name: espanol-data          # persists the SQLite database across deploys
-      mountPath: /data
-      sizeGB: 1
+        generateValue: true       # stable secret so logins survive restarts
+      - key: DATABASE_URL         # connection string from the database above
+        fromDatabase:
+          name: espanol-db
+          property: connectionString

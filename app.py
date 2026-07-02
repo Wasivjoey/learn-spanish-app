@@ -1,17 +1,19 @@
 """Español para Todos — Flask backend.
 
 Serves the PWA (public/) and a small JSON API for accounts and per-account
-progress tracking. Auth uses signed bearer tokens (itsdangerous) so no extra
-dependencies beyond Flask are required; passwords are hashed with werkzeug.
+progress tracking. Auth uses signed bearer tokens (itsdangerous); passwords are
+hashed with werkzeug. Data is stored in PostgreSQL.
 """
 
 import os
 import re
 import sys
-import sqlite3
+import time
 import secrets
 from datetime import datetime, date, timedelta
 
+import psycopg2
+from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify, send_from_directory, g
 from werkzeug.security import generate_password_hash, check_password_hash
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
@@ -31,11 +33,16 @@ if BASE_DIR not in sys.path:
 from src.curriculum import CURRICULUM, LESSON_IDS  # noqa: E402
 PUBLIC_DIR = os.path.join(BASE_DIR, "public")
 
-# On Render, mount a persistent disk and set DATA_DIR to its path (e.g. /data)
-# so the SQLite file survives deploys. Locally it defaults to ./data.
-DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
-os.makedirs(DATA_DIR, exist_ok=True)
-DB_PATH = os.path.join(DATA_DIR, "app.db")
+# PostgreSQL connection string. On Render this is provided automatically when a
+# database is linked (render.yaml wires DATABASE_URL). Locally it defaults to a
+# postgres on localhost.
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/espanol"
+)
+# Some hosts hand out the legacy "postgres://" scheme; psycopg2 accepts both, but
+# normalize for consistency.
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
 
 # Set SECRET_KEY in the environment for production so tokens survive restarts.
 SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
@@ -51,55 +58,82 @@ DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # Database
 # --------------------------------------------------------------------------- #
 def get_db():
+    """One PostgreSQL connection per request, stored on Flask's `g`."""
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        g.db = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
     return g.db
 
 
 @app.teardown_appcontext
-def close_db(_exc):
+def close_db(exc):
     db = g.pop("db", None)
     if db is not None:
+        # Roll back anything left uncommitted on error, then close.
+        if exc is not None:
+            db.rollback()
         db.close()
 
 
+def fetchone(sql, params=()):
+    with get_db().cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchone()
+
+
+def fetchall(sql, params=()):
+    with get_db().cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+
+def execute(sql, params=(), returning=False):
+    with get_db().cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchone() if returning else None
+
+
 def init_db():
-    db = sqlite3.connect(DB_PATH)
-    db.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            username      TEXT UNIQUE NOT NULL,
-            email         TEXT,
-            password_hash TEXT NOT NULL,
-            learner_name  TEXT,
-            age_band      TEXT,
-            created_at    TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS lesson_progress (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id      INTEGER NOT NULL,
-            lesson_id    TEXT NOT NULL,
-            score        INTEGER NOT NULL DEFAULT 0,
-            completed_at TEXT NOT NULL,
-            UNIQUE (user_id, lesson_id),
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS daily_activity (
-            id                INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id           INTEGER NOT NULL,
-            day               TEXT NOT NULL,
-            lessons_completed INTEGER NOT NULL DEFAULT 0,
-            minutes           INTEGER NOT NULL DEFAULT 0,
-            UNIQUE (user_id, day),
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-        );
-        """
-    )
-    db.commit()
-    db.close()
+    """Create tables if they don't exist, retrying while the DB comes up."""
+    last_err = None
+    for attempt in range(10):
+        try:
+            conn = psycopg2.connect(DATABASE_URL)
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        id            SERIAL PRIMARY KEY,
+                        username      TEXT UNIQUE NOT NULL,
+                        email         TEXT,
+                        password_hash TEXT NOT NULL,
+                        learner_name  TEXT,
+                        age_band      TEXT,
+                        created_at    TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS lesson_progress (
+                        id           SERIAL PRIMARY KEY,
+                        user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        lesson_id    TEXT NOT NULL,
+                        score        INTEGER NOT NULL DEFAULT 0,
+                        completed_at TEXT NOT NULL,
+                        UNIQUE (user_id, lesson_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS daily_activity (
+                        id                SERIAL PRIMARY KEY,
+                        user_id           INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        day               TEXT NOT NULL,
+                        lessons_completed INTEGER NOT NULL DEFAULT 0,
+                        minutes           INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE (user_id, day)
+                    );
+                    """
+                )
+            conn.close()
+            return
+        except psycopg2.OperationalError as e:  # DB not ready yet
+            last_err = e
+            time.sleep(min(2 ** attempt, 5))
+    raise RuntimeError(f"Could not connect to PostgreSQL: {last_err}")
 
 
 init_db()
@@ -132,8 +166,7 @@ def current_user():
         data = serializer.loads(token, max_age=TOKEN_MAX_AGE)
     except (BadSignature, SignatureExpired):
         return None
-    row = get_db().execute("SELECT * FROM users WHERE id = ?", (data["uid"],)).fetchone()
-    return row
+    return fetchone("SELECT * FROM users WHERE id = %s", (data["uid"],))
 
 
 def require_auth():
@@ -159,13 +192,12 @@ def register():
         return jsonify(error="Password must be at least 6 characters"), 400
 
     db = get_db()
-    exists = db.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
-    if exists:
+    if fetchone("SELECT id FROM users WHERE username = %s", (username,)):
         return jsonify(error="That username is already taken"), 409
 
-    cur = db.execute(
+    row = execute(
         """INSERT INTO users (username, email, password_hash, learner_name, age_band, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+           VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
         (
             username,
             (data.get("email") or "").strip() or None,
@@ -174,9 +206,9 @@ def register():
             (data.get("ageBand") or "").strip() or None,
             datetime.utcnow().isoformat(),
         ),
+        returning=True,
     )
     db.commit()
-    row = db.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
     return jsonify(token=make_token(row["id"]), user=public_user(row))
 
 
@@ -187,7 +219,7 @@ def login():
     password = data.get("password") or ""
     if not username or not password:
         return jsonify(error="Username and password are required"), 400
-    row = get_db().execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    row = fetchone("SELECT * FROM users WHERE username = %s", (username,))
     if not row or not check_password_hash(row["password_hash"], password):
         return jsonify(error="Incorrect username or password"), 401
     return jsonify(token=make_token(row["id"]), user=public_user(row))
@@ -208,17 +240,17 @@ def update_me():
         return err
     data = request.get_json(silent=True) or {}
     db = get_db()
-    db.execute(
-        "UPDATE users SET learner_name = ?, age_band = ?, email = ? WHERE id = ?",
+    row = execute(
+        "UPDATE users SET learner_name = %s, age_band = %s, email = %s WHERE id = %s RETURNING *",
         (
             (data.get("learnerName") or user["learner_name"]),
             (data.get("ageBand") or user["age_band"]),
             (data.get("email") or user["email"]),
             user["id"],
         ),
+        returning=True,
     )
     db.commit()
-    row = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
     return jsonify(user=public_user(row))
 
 
@@ -250,15 +282,14 @@ def get_progress():
     user, err = require_auth()
     if err:
         return err
-    db = get_db()
-    rows = db.execute(
-        "SELECT lesson_id, score, completed_at FROM lesson_progress WHERE user_id = ?",
+    rows = fetchall(
+        "SELECT lesson_id, score, completed_at FROM lesson_progress WHERE user_id = %s",
         (user["id"],),
-    ).fetchall()
-    activity = db.execute(
-        "SELECT day, lessons_completed, minutes FROM daily_activity WHERE user_id = ? ORDER BY day DESC",
+    )
+    activity = fetchall(
+        "SELECT day, lessons_completed, minutes FROM daily_activity WHERE user_id = %s ORDER BY day DESC",
         (user["id"],),
-    ).fetchall()
+    )
 
     completed = {
         r["lesson_id"]: {"score": r["score"], "completedAt": r["completed_at"]} for r in rows
@@ -301,25 +332,30 @@ def complete_lesson():
     now = datetime.utcnow().isoformat()
 
     db = get_db()
-    already = db.execute(
-        "SELECT id FROM lesson_progress WHERE user_id = ? AND lesson_id = ?",
+    already = fetchone(
+        "SELECT id FROM lesson_progress WHERE user_id = %s AND lesson_id = %s",
         (user["id"], lesson_id),
-    ).fetchone()
+    )
 
-    db.execute(
+    # Keep the best score; refresh the completion timestamp.
+    execute(
         """INSERT INTO lesson_progress (user_id, lesson_id, score, completed_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(user_id, lesson_id)
-           DO UPDATE SET score = MAX(score, excluded.score), completed_at = excluded.completed_at""",
+           VALUES (%s, %s, %s, %s)
+           ON CONFLICT (user_id, lesson_id)
+           DO UPDATE SET score = GREATEST(lesson_progress.score, EXCLUDED.score),
+                         completed_at = EXCLUDED.completed_at""",
         (user["id"], lesson_id, score, now),
     )
+    # A lesson counts toward the day's tally only the first time it's finished,
+    # but minutes always accrue.
     inc = 0 if already else 1
-    db.execute(
+    execute(
         """INSERT INTO daily_activity (user_id, day, lessons_completed, minutes)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(user_id, day)
-           DO UPDATE SET lessons_completed = lessons_completed + ?, minutes = minutes + ?""",
-        (user["id"], day, inc, minutes, inc, minutes),
+           VALUES (%s, %s, %s, %s)
+           ON CONFLICT (user_id, day)
+           DO UPDATE SET lessons_completed = daily_activity.lessons_completed + EXCLUDED.lessons_completed,
+                         minutes = daily_activity.minutes + EXCLUDED.minutes""",
+        (user["id"], day, inc, minutes),
     )
     db.commit()
     return jsonify(ok=True)

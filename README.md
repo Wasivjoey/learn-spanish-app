@@ -25,7 +25,7 @@ from absolute beginner (as young as 3) to conversational — over a structured
 
 ## Tech
 
-- **Backend:** Python + Flask, SQLite (stdlib `sqlite3`), password hashing via
+- **Backend:** Python + Flask, PostgreSQL (via `psycopg2`), password hashing via
   werkzeug (pbkdf2), signed bearer tokens via `itsdangerous` (bundled with Flask).
 - **Frontend:** vanilla JS single‑page app, Web Speech API (TTS + recognition),
   service worker + web manifest for PWA/offline.
@@ -34,14 +34,25 @@ from absolute beginner (as young as 3) to conversational — over a structured
 
 ## Run locally
 
+You need a PostgreSQL database. The quickest way is Docker:
+
+```bash
+docker run --name espanol-pg -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=espanol -p 5432:5432 -d postgres:16
+```
+
+Then start the app:
+
 ```bash
 pip install -r requirements.txt
 python make_icons.py        # generate the PWA icons
+export DATABASE_URL="postgresql://postgres:postgres@localhost:5432/espanol"
 python app.py               # dev server on http://localhost:3000
 ```
 
-Set `SECRET_KEY` to keep sessions valid across restarts (otherwise a random one
-is generated each boot):
+`DATABASE_URL` defaults to `postgresql://postgres:postgres@localhost:5432/espanol`
+if unset. Tables are created automatically on first run. Set `SECRET_KEY` to keep
+sessions valid across restarts (otherwise a random one is generated each boot):
 
 ```bash
 SECRET_KEY="some-long-random-string" python app.py
@@ -53,18 +64,19 @@ This folder ships a `render.yaml` blueprint.
 
 1. Push this repository to GitHub.
 2. In Render: **New +** → **Blueprint** → select the repo.
-3. Render reads `render.yaml`, provisions a free web service plus a
-   1 GB persistent disk mounted at `/data` (where the SQLite database lives), and
-   generates a stable `SECRET_KEY`.
+3. Render reads `render.yaml`, provisions a free web service **plus a managed
+   PostgreSQL database**, wires `DATABASE_URL` into the service, and generates a
+   stable `SECRET_KEY`.
 4. When the build finishes, open the service URL and install it to your home
    screen.
 
-To deploy manually instead of via Blueprint, create a **Web Service** with:
+To deploy manually instead of via Blueprint:
 
-- **Build Command:** `pip install -r requirements.txt && python make_icons.py`
-- **Start Command:** `gunicorn app:app --bind 0.0.0.0:$PORT`
-- Add a **Disk** mounted at `/data` and env var `DATA_DIR=/data` so progress
-  survives deploys.
+1. Create a **PostgreSQL** instance in Render and copy its **Internal Database URL**.
+2. Create a **Web Service** with:
+   - **Build Command:** `pip install -r requirements.txt && python make_icons.py`
+   - **Start Command:** `gunicorn app:app --bind 0.0.0.0:$PORT`
+   - Env vars: `DATABASE_URL` (the internal URL from step 1) and `SECRET_KEY`.
 
 ## API (all JSON)
 
